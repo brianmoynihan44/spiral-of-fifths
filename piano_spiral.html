@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>88-Key Piano — 3D Note Spiral</title>
+<style>
+  :root { --piano-h: 150px; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0e1116; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  #scene { position: absolute; inset: 0; bottom: var(--piano-h); }
+  #scene canvas { display: block; cursor: grab; }
+  #scene canvas:active { cursor: grabbing; }
+
+  #hud { position: absolute; top: 14px; left: 16px; z-index: 10; color: #e8eaf0; user-select: none; }
+  #hud h1 { font-size: 17px; font-weight: 600; letter-spacing: .2px; }
+  #hud p { font-size: 12px; color: #8b93a3; margin-top: 4px; }
+  #viewBtn {
+    margin-top: 10px; padding: 8px 14px; font-size: 13px; font-weight: 600;
+    color: #0e1116; background: #e8eaf0; border: none; border-radius: 8px; cursor: pointer;
+  }
+  #viewBtn:hover { background: #ffffff; }
+
+  #readout {
+    position: absolute; top: 14px; right: 16px; z-index: 10; text-align: right;
+    color: #e8eaf0; user-select: none; min-width: 130px;
+  }
+  #readout .name { font-size: 30px; font-weight: 700; line-height: 1.1; }
+  #readout .hz { font-size: 13px; color: #8b93a3; }
+
+  #tooltip {
+    position: fixed; z-index: 50; pointer-events: none; display: none;
+    background: rgba(20,24,32,.92); border: 1px solid rgba(255,255,255,.15);
+    color: #fff; padding: 6px 10px; border-radius: 8px; font-size: 13px; white-space: nowrap;
+    transform: translate(14px, -32px);
+  }
+  #tooltip .hz { color: #9aa3b5; font-size: 11px; }
+  #tooltip .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+
+  #piano {
+    position: absolute; left: 0; right: 0; bottom: 0; height: var(--piano-h);
+    background: #1a1e26; border-top: 1px solid #2a2f3a; padding: 8px 8px 10px;
+  }
+  #keys { position: relative; width: 100%; height: 100%; }
+  .key { position: absolute; top: 0; cursor: pointer; }
+  .key.white {
+    background: linear-gradient(#fdfdfd, #eef0f2);
+    border: 1px solid #555c69; border-radius: 0 0 4px 4px; height: 100%; z-index: 1;
+  }
+  .key.black {
+    background: linear-gradient(#3a3f49, #14171c);
+    border: 1px solid #000; border-radius: 0 0 3px 3px; height: 60%; z-index: 2;
+  }
+  .key .strip { position: absolute; left: 0; right: 0; bottom: 0; height: 7px; border-radius: 0 0 3px 3px; opacity: .95; }
+  .key.white:hover, .key.white.lit { background: var(--c, #ddd); }
+  .key.black:hover, .key.black.lit { background: var(--c, #444); }
+  .key .lbl {
+    position: absolute; bottom: 10px; width: 100%; text-align: center;
+    font-size: 9px; color: #6b7280; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="scene"></div>
+
+<div id="hud">
+  <h1>88-Key Note Spiral</h1>
+  <p>Drag to rotate &nbsp;·&nbsp; Scroll to zoom &nbsp;·&nbsp; Hover a dot or key to play</p>
+  <button id="viewBtn">Top-down view (circle of notes)</button>
+</div>
+
+<div id="readout"><div class="name">&nbsp;</div><div class="hz">&nbsp;</div></div>
+<div id="tooltip"></div>
+
+<div id="piano"><div id="keys"></div></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function () {
+  // ---------- Note data ----------
+  const PC_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+  const BLACK_PC = new Set([1,3,6,8,10]);
+  const pcColor = pc => `hsl(${pc * 30}, 78%, 58%)`;
+
+  const notes = [];                       // midi 21 (A0) .. 108 (C8)
+  for (let m = 21; m <= 108; m++) {
+    const pc = m % 12;
+    notes.push({
+      midi: m, pc,
+      name: PC_NAMES[pc] + (Math.floor(m / 12) - 1),
+      freq: 440 * Math.pow(2, (m - 69) / 12),
+      black: BLACK_PC.has(pc),
+      color: pcColor(pc)
+    });
+  }
+
+  // ---------- Audio (piano-like synth) ----------
+  let actx = null;
+  function audio() {
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    return actx;
+  }
+  function playNote(freq) {
+    const ctx = audio();
+    const t = ctx.currentTime;
+    const dur = 1.7;
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t);
+    env.gain.exponentialRampToValueAtTime(0.28, t + 0.006);   // fast strike
+    env.gain.exponentialRampToValueAtTime(0.0001, t + dur);   // decay
+
+    const filt = ctx.createBiquadFilter();
+    filt.type = 'lowpass';
+    filt.frequency.setValueAtTime(Math.min(9000, freq * 7), t);
+    filt.frequency.exponentialRampToValueAtTime(Math.max(600, freq * 1.6), t + dur);
+    filt.Q.value = 0.4;
+
+    env.connect(filt).connect(ctx.destination);
+
+    const harm = [[1, 1], [2, 0.45], [3, 0.22], [4, 0.1], [5, 0.05]];
+    for (const [n, g] of harm) {
+      if (freq * n > 12000) continue;
+      const o = ctx.createOscillator();
+      o.type = 'sine';
+      o.frequency.value = freq * n;
+      o.detune.value = (n - 1) * 1.5;     // slight inharmonicity
+      const og = ctx.createGain();
+      og.gain.value = g;
+      o.connect(og).connect(env);
+      o.start(t);
+      o.stop(t + dur + 0.05);
+    }
+  }
+
+  // ---------- Shared hover handling ----------
+  const tooltip = document.getElementById('tooltip');
+  const roName = document.querySelector('#readout .name');
+  const roHz = document.querySelector('#readout .hz');
+  let hovered = null;   // midi of currently hovered note
+
+  function fmtHz(f) { return f.toFixed(2) + ' Hz'; }
+
+  function setHover(note, x, y) {
+    if (note) {
+      tooltip.style.display = 'block';
+      tooltip.innerHTML =
+        `<span class="swatch" style="background:${note.color}"></span>` +
+        `<b>${note.name}</b> <span class="hz">${fmtHz(note.freq)}</span>`;
+      if (x != null) { tooltip.style.left = x + 'px'; tooltip.style.top = y + 'px'; }
+      roName.textContent = note.name;
+      roName.style.color = note.color;
+      roHz.textContent = fmtHz(note.freq);
+      if (hovered !== note.midi) { playNote(note.freq); hovered = note.midi; }
+      highlightKey(note.midi, true);
+      highlightDot(note.midi, true);
+    } else {
+      tooltip.style.display = 'none';
+      if (hovered != null) { highlightKey(hovered, false); highlightDot(hovered, false); }
+      hovered = null;
+    }
+  }
+  document.addEventListener('mousemove', e => {
+    if (tooltip.style.display === 'block') {
+      tooltip.style.left = e.clientX + 'px';
+      tooltip.style.top = e.clientY + 'px';
+    }
+  });
+
+  // ---------- Piano keyboard ----------
+  const keysEl = document.getElementById('keys');
+  const keyByMidi = {};
+  const whiteCount = notes.filter(n => !n.black).length;   // 52
+  const wW = 100 / whiteCount, bW = wW * 0.58;
+  let wIdx = 0;
+  for (const n of notes) {
+    const el = document.createElement('div');
+    el.className = 'key ' + (n.black ? 'black' : 'white');
+    el.style.setProperty('--c', n.color);
+    if (n.black) {
+      el.style.left = (wIdx * wW - bW / 2) + '%';
+      el.style.width = bW + '%';
+    } else {
+      el.style.left = (wIdx * wW) + '%';
+      el.style.width = wW + '%';
+      wIdx++;
+    }
+    const strip = document.createElement('div');
+    strip.className = 'strip';
+    strip.style.background = n.color;
+    el.appendChild(strip);
+    if (n.pc === 0) {                                    // label the C's
+      const lbl = document.createElement('div');
+      lbl.className = 'lbl';
+      lbl.textContent = n.name;
+      el.appendChild(lbl);
+    }
+    el.addEventListener('mouseenter', e => setHover(n, e.clientX, e.clientY));
+    el.addEventListener('mouseleave', () => setHover(null));
+    keysEl.appendChild(el);
+    keyByMidi[n.midi] = el;
+  }
+  function highlightKey(midi, on) { keyByMidi[midi].classList.toggle('lit', on); }
+
+  // ---------- Three.js spiral ----------
+  const container = document.getElementById('scene');
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0e1116);
+
+  const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 300);
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  container.appendChild(renderer.domElement);
+
+  scene.add(new THREE.AmbientLight(0xffffff, 0.65));
+  const dl = new THREE.DirectionalLight(0xffffff, 0.7);
+  dl.position.set(8, 20, 12);
+  scene.add(dl);
+
+  // Helix geometry: same pitch class -> same angle -> vertical alignment.
+  // Top-down: C at top of screen, C->B clockwise.
+  const R = 6, dy = 0.2;
+  const yOf = m => (m - 21) * dy - (87 * dy) / 2;
+  const angOf = pc => pc * (Math.PI / 6);
+  const posOf = n => new THREE.Vector3(
+    R * Math.sin(angOf(n.pc)), yOf(n.midi), -R * Math.cos(angOf(n.pc))
+  );
+
+  const dotByMidi = {};
+  const dots = [];
+  const sphereGeo = new THREE.SphereGeometry(0.34, 20, 14);
+  for (const n of notes) {
+    const mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(n.color), roughness: 0.45, metalness: 0.1,
+      emissive: new THREE.Color(n.color), emissiveIntensity: 0.12
+    });
+    const mesh = new THREE.Mesh(sphereGeo, mat);
+    mesh.position.copy(posOf(n));
+    mesh.userData.note = n;
+    scene.add(mesh);
+    dots.push(mesh);
+    dotByMidi[n.midi] = mesh;
+  }
+  function highlightDot(midi, on) {
+    const d = dotByMidi[midi];
+    d.scale.setScalar(on ? 1.7 : 1);
+    d.material.emissiveIntensity = on ? 0.85 : 0.12;
+  }
+
+  // True helix connecting neighboring semitones: the continuous angle
+  // a(m) = m * 30 deg agrees with each note's pitch-class angle at integer m,
+  // so the curve winds around the cylinder passing exactly through every dot.
+  {
+    const samples = [];
+    const STEPS = 12;                                  // samples per semitone
+    for (let i = 0; i <= 87 * STEPS; i++) {
+      const m = 21 + i / STEPS;
+      const a = m * (Math.PI / 6);
+      samples.push(new THREE.Vector3(
+        R * Math.sin(a), (m - 21) * dy - (87 * dy) / 2, -R * Math.cos(a)
+      ));
+    }
+    const curve = new THREE.CatmullRomCurve3(samples);
+    const tubeGeo = new THREE.TubeGeometry(curve, 1200, 0.06, 8, false);
+    // Vertex colors follow pitch class (y position maps back to midi number)
+    const pos = tubeGeo.attributes.position;
+    const colors = new Float32Array(pos.count * 3);
+    const tmp = new THREE.Color();
+    for (let i = 0; i < pos.count; i++) {
+      const m = (pos.getY(i) + (87 * dy) / 2) / dy + 21;
+      tmp.setHSL((((m % 12) + 12) % 12) / 12, 0.78, 0.58);
+      colors[i * 3] = tmp.r; colors[i * 3 + 1] = tmp.g; colors[i * 3 + 2] = tmp.b;
+    }
+    tubeGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    const tube = new THREE.Mesh(tubeGeo, new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.45
+    }));
+    scene.add(tube);
+  }
+
+  // Vertical alignment guides per pitch class
+  for (let pc = 0; pc < 12; pc++) {
+    const group = notes.filter(n => n.pc === pc);
+    const a = angOf(pc), x = R * Math.sin(a), z = -R * Math.cos(a);
+    const geo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(x, yOf(group[0].midi) - 0.5, z),
+      new THREE.Vector3(x, yOf(group[group.length - 1].midi) + 0.5, z)
+    ]);
+    const line = new THREE.Line(geo, new THREE.LineBasicMaterial({
+      color: new THREE.Color(pcColor(pc)), transparent: true, opacity: 0.28
+    }));
+    scene.add(line);
+  }
+
+  // Pitch-class label sprites above the helix
+  function labelSprite(text, color) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const g = c.getContext('2d');
+    g.fillStyle = color;
+    g.font = 'bold 72px -apple-system, Segoe UI, Arial';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(text, 64, 70);
+    const tex = new THREE.CanvasTexture(c);
+    const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
+    spr.scale.setScalar(1.7);
+    return spr;
+  }
+  const topY = yOf(108) + 1.4;
+  for (let pc = 0; pc < 12; pc++) {
+    const a = angOf(pc), rr = R + 1.4;
+    const spr = labelSprite(PC_NAMES[pc], pcColor(pc));
+    spr.position.set(rr * Math.sin(a), topY, -rr * Math.cos(a));
+    scene.add(spr);
+  }
+
+  // ---------- Camera: custom orbit + animated top-down toggle ----------
+  const sph = { theta: 0.55, phi: 1.15, r: 28 };       // 3D default
+  const VIEW_3D = { theta: 0.55, phi: 1.15, r: 28 };
+  const VIEW_TOP = { theta: 0, phi: 0.02, r: 30 };
+  let anim = null;                                      // {from,to,t0,dur}
+  let topDown = false;
+  const viewBtn = document.getElementById('viewBtn');
+
+  function applyCamera() {
+    const { theta, phi, r } = sph;
+    camera.position.set(
+      r * Math.sin(phi) * Math.sin(theta),
+      r * Math.cos(phi),
+      r * Math.sin(phi) * Math.cos(theta)
+    );
+    camera.lookAt(0, 0, 0);
+  }
+  function animateTo(target) {
+    anim = { from: { ...sph }, to: { ...target }, t0: performance.now(), dur: 900 };
+  }
+  function setBtn() {
+    viewBtn.textContent = topDown ? 'Back to 3D view' : 'Top-down view (circle of notes)';
+  }
+  viewBtn.addEventListener('click', () => {
+    topDown = !topDown;
+    setBtn();
+    animateTo(topDown ? VIEW_TOP : VIEW_3D);
+  });
+
+  // Drag / wheel / touch controls
+  const cv = renderer.domElement;
+  let dragging = false, px = 0, py = 0, pinch = 0;
+  function userMoved() {
+    anim = null;
+    if (topDown && sph.phi > 0.25) { topDown = false; setBtn(); }
+  }
+  cv.addEventListener('mousedown', e => { dragging = true; px = e.clientX; py = e.clientY; });
+  window.addEventListener('mouseup', () => dragging = false);
+  window.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    userMoved();
+    sph.theta -= (e.clientX - px) * 0.006;
+    sph.phi = Math.min(Math.PI - 0.05, Math.max(0.02, sph.phi - (e.clientY - py) * 0.006));
+    px = e.clientX; py = e.clientY;
+  });
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    anim = null;
+    sph.r = Math.min(70, Math.max(9, sph.r * (1 + e.deltaY * 0.0012)));
+  }, { passive: false });
+  cv.addEventListener('touchstart', e => {
+    if (e.touches.length === 1) { dragging = true; px = e.touches[0].clientX; py = e.touches[0].clientY; }
+    else if (e.touches.length === 2) pinch = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+  }, { passive: true });
+  cv.addEventListener('touchmove', e => {
+    if (e.touches.length === 1 && dragging) {
+      userMoved();
+      sph.theta -= (e.touches[0].clientX - px) * 0.006;
+      sph.phi = Math.min(Math.PI - 0.05, Math.max(0.02, sph.phi - (e.touches[0].clientY - py) * 0.006));
+      px = e.touches[0].clientX; py = e.touches[0].clientY;
+    } else if (e.touches.length === 2) {
+      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX,
+                           e.touches[0].clientY - e.touches[1].clientY);
+      if (pinch) { anim = null; sph.r = Math.min(70, Math.max(9, sph.r * pinch / d)); }
+      pinch = d;
+    }
+  }, { passive: true });
+  cv.addEventListener('touchend', () => { dragging = false; pinch = 0; });
+
+  // Raycast hover on dots
+  const raycaster = new THREE.Raycaster();
+  const mouse = new THREE.Vector2(-2, -2);
+  cv.addEventListener('mousemove', e => {
+    const r = cv.getBoundingClientRect();
+    mouse.x = ((e.clientX - r.left) / r.width) * 2 - 1;
+    mouse.y = -((e.clientY - r.top) / r.height) * 2 + 1;
+  });
+  cv.addEventListener('mouseleave', () => { mouse.set(-2, -2); });
+
+  let canvasHover = null;
+  function pick() {
+    raycaster.setFromCamera(mouse, camera);
+    const hit = raycaster.intersectObjects(dots)[0];
+    const note = hit ? hit.object.userData.note : null;
+    if ((note && note.midi) !== (canvasHover && canvasHover.midi)) {
+      canvasHover = note;
+      setHover(note);
+      cv.style.cursor = note ? 'pointer' : '';
+    }
+  }
+
+  // ---------- Resize & render loop ----------
+  function resize() {
+    const w = container.clientWidth, h = container.clientHeight;
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  const ease = t => t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+  function loop(now) {
+    if (anim) {
+      const t = Math.min(1, (now - anim.t0) / anim.dur);
+      const k = ease(t);
+      sph.theta = anim.from.theta + (anim.to.theta - anim.from.theta) * k;
+      sph.phi   = anim.from.phi   + (anim.to.phi   - anim.from.phi)   * k;
+      sph.r     = anim.from.r     + (anim.to.r     - anim.from.r)     * k;
+      if (t >= 1) anim = null;
+    }
+    applyCamera();
+    pick();
+    renderer.render(scene, camera);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  // Unlock audio on first interaction (browser autoplay policy)
+  window.addEventListener('pointerdown', audio, { once: true });
+})();
+</script>
+</body>
+</html>
